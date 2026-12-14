@@ -1,5 +1,8 @@
 import streamlit as st
 import os
+import tempfile
+import re
+from urllib.parse import urlsplit
 from github import Github
 from git import Repo
 from sentence_transformers import SentenceTransformer
@@ -20,12 +23,25 @@ client = OpenAI(
     api_key=st.secrets["GROQ_API_KEY"]
 )
 
-# Function to clone repository
-def clone_repository(repo_url):
-    repo_name = repo_url.split("/")[-1]
-    repo_path = f"/tmp/{repo_name}"
+# Canonical GitHub repository identity, shared by indexing and retrieval.
+def repository_identity(repo_url):
+    parsed = urlsplit(repo_url.strip())
+    path = parsed.path.rstrip("/")
+    if path.endswith(".git"):
+        path = path[:-4]
+    if (parsed.scheme not in {"http", "https"} or
+            parsed.netloc.lower() != "github.com" or
+            parsed.query or parsed.fragment or
+            not re.fullmatch(r"/[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", path) or
+            path.split("/")[-1] in {".", ".."}):
+        raise ValueError("Enter a GitHub repository URL (https://github.com/owner/repo).")
+    identity = path[1:].lower()
+    return f"https://github.com/{identity}.git", identity
+
+
+# The caller owns the temporary directory and its cleanup.
+def clone_repository(repo_url, repo_path):
     Repo.clone_from(repo_url, repo_path)
-    return repo_path
 
 # Function to get file content
 def get_file_content(file_path, repo_path):
@@ -43,10 +59,9 @@ def get_main_files_content(repo_path):
     SUPPORTED_EXTENSIONS = {'.py', '.js', '.tsx', '.jsx', '.ipynb', '.java', '.cpp', '.ts', '.go', '.rs', '.vue', '.swift', '.c', '.h'}
     IGNORED_DIRS = {'node_modules', 'venv', 'env', 'dist', 'build', '.git', '__pycache__', '.next', '.vscode', 'vendor'}
     files_content = []
-    for root, _, files in os.walk(repo_path):
-        if any(ignored_dir in root for ignored_dir in IGNORED_DIRS):
-            continue
-        for file in files:
+    for root, dirs, files in os.walk(repo_path):
+        dirs[:] = sorted(d for d in dirs if d not in IGNORED_DIRS)
+        for file in sorted(files):
             file_path = os.path.join(root, file)
             if os.path.splitext(file)[1] in SUPPORTED_EXTENSIONS:
                 file_content = get_file_content(file_path, repo_path)
@@ -88,45 +103,51 @@ st.title("Codebase RAG Chatbot")
 repo_url = st.text_input("Enter GitHub Repository URL:")
 
 if repo_url:
-    if 'repo_processed' not in st.session_state:
-        st.session_state.repo_processed = False
+    try:
+        clone_url, namespace = repository_identity(repo_url)
+    except ValueError as exc:
+        st.error(str(exc))
+        st.stop()
 
-    if not st.session_state.repo_processed:
+    if st.session_state.get("processed_namespace") != namespace:
+        # Never mark a repository processed until indexing succeeds.
+        st.session_state.pop("processed_namespace", None)
         with st.spinner("Processing repository..."):
-            # Clone repository
-            repo_path = clone_repository(repo_url)
-            
-            # Get file contents
-            file_content = get_main_files_content(repo_path)
-            
-            # Process and store embeddings
+            with tempfile.TemporaryDirectory(prefix="codebase-rag-") as repo_path:
+                clone_repository(clone_url, repo_path)
+                file_content = get_main_files_content(repo_path)
+
             documents = []
+            ids = []
             for file in file_content:
-                code_chunks = get_code_chunks(file['content'])
-                for i, chunk in enumerate(code_chunks):
-                    doc = Document(
+                for i, chunk in enumerate(get_code_chunks(file["content"])):
+                    documents.append(Document(
                         page_content=chunk,
-                        metadata={"source": file['name'], "chunk_id": i, "text": chunk}
-                    )
-                    documents.append(doc)
-            
+                        metadata={"source": file["name"], "chunk_id": i, "text": chunk}
+                    ))
+                    ids.append(f'{file["name"]}:{i}')
+
+            if not documents:
+                st.warning("No supported source files found.")
+                st.stop()
+
             vectorstore = PineconeVectorStore.from_documents(
                 documents=documents,
                 embedding=HuggingFaceEmbeddings(),
                 index_name="codebase-rag",
-                namespace=repo_url
+                namespace=namespace,
+                ids=ids
             )
-            
-            st.session_state.repo_processed = True
+
+            st.session_state.processed_namespace = namespace
             st.success("Repository processed and embeddings stored!")
 
-    # Chat interface
-    if st.session_state.repo_processed:
+    if st.session_state.get("processed_namespace") == namespace:
         st.subheader("Ask questions about the codebase:")
         user_question = st.text_input("Your question:")
         if user_question:
             with st.spinner("Generating response..."):
-                response = perform_rag(user_question, repo_url)
+                response = perform_rag(user_question, namespace)
                 st.write(response)
 
 else:
